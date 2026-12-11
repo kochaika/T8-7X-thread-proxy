@@ -102,6 +102,47 @@ static void apply_xy(uint16_t x, uint16_t y)
     fixture_set_hsi(s_hue_degrees, s_saturation_255);
 }
 
+/* Drives the fixture engine that matches a ColorMode, from the colour the data model stores
+ * now. The attributes are read rather than the s_* cache, because XY writes overwrite
+ * s_hue_degrees and s_saturation_255. */
+static void apply_color_mode(uint16_t endpoint_id, uint8_t color_mode)
+{
+    esp_matter_attr_val_t val = esp_matter_invalid(NULL);
+    attribute_t *attribute = NULL;
+
+    if (color_mode == (uint8_t)ColorControl::ColorMode::kCurrentHueAndCurrentSaturation) {
+        attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentHue::Id);
+        if (attribute) {
+            attribute::get_val(attribute, &val);
+            s_hue_degrees = matter_hue_to_degrees(val.val.u8);
+        }
+        attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentSaturation::Id);
+        if (attribute) {
+            attribute::get_val(attribute, &val);
+            s_saturation_255 = matter_saturation_to_byte(val.val.u8);
+        }
+        fixture_set_hsi(s_hue_degrees, s_saturation_255);
+    } else if (color_mode == (uint8_t)ColorControl::ColorMode::kCurrentXAndCurrentY) {
+        attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentX::Id);
+        if (attribute) {
+            attribute::get_val(attribute, &val);
+            s_current_x = val.val.u16;
+        }
+        attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentY::Id);
+        if (attribute) {
+            attribute::get_val(attribute, &val);
+            s_current_y = val.val.u16;
+        }
+        apply_xy(s_current_x, s_current_y);
+    } else {
+        attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::ColorTemperatureMireds::Id);
+        if (attribute) {
+            attribute::get_val(attribute, &val);
+            fixture_set_cct_kelvin(mireds_to_kelvin(val.val.u16));
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ Matter -> DMX --- */
 
 static esp_err_t app_driver_light_set_power(esp_matter_attr_val_t *val)
@@ -176,10 +217,15 @@ esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_
             err = app_driver_light_set_brightness(val);
         }
     } else if (cluster_id == ColorControl::Id) {
-        /* Which attribute was written picks the fixture's engine: hue, saturation and xy all
-         * end up on HSI, colour temperature on CCT. ColorMode itself is not usable here —
-         * this callback runs at PRE_UPDATE, before the cluster server has updated it. */
-        if (attribute_id == ColorControl::Attributes::CurrentHue::Id) {
+        /* The fixture's engine follows two things: writes to ColorMode, and changes to the colour
+         * values (hue, saturation and xy go to HSI, colour temperature to CCT). This callback
+         * runs only when a value changes. A command whose target colour is already stored
+         * changes ColorMode alone, so ColorMode has to switch the engine too. At PRE_UPDATE
+         * `val` holds the new mode, and the colour attributes still hold the start of the
+         * transition. */
+        if (attribute_id == ColorControl::Attributes::ColorMode::Id) {
+            apply_color_mode(endpoint_id, val->val.u8);
+        } else if (attribute_id == ColorControl::Attributes::CurrentHue::Id) {
             err = app_driver_light_set_hue(val);
         } else if (attribute_id == ColorControl::Attributes::CurrentSaturation::Id) {
             err = app_driver_light_set_saturation(val);
@@ -203,45 +249,12 @@ esp_err_t app_driver_light_set_defaults(uint16_t endpoint_id)
     attribute_t *attribute = NULL;
 
     /* Colour first, then brightness, then power: the fixture should never briefly show the
-     * wrong colour at the moment it comes up. Here, unlike in the update callback, ColorMode
-     * is authoritative — Matter has started and the persisted value is loaded. */
+     * wrong colour at the moment it comes up. Matter has started, so the persisted ColorMode
+     * is loaded and picks the engine. */
     attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::ColorMode::Id);
     if (attribute) {
         attribute::get_val(attribute, &val);
-        const uint8_t color_mode = val.val.u8;
-
-        if (color_mode == (uint8_t)ColorControl::ColorMode::kCurrentHueAndCurrentSaturation) {
-            attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentHue::Id);
-            if (attribute) {
-                attribute::get_val(attribute, &val);
-                s_hue_degrees = matter_hue_to_degrees(val.val.u8);
-            }
-            attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentSaturation::Id);
-            if (attribute) {
-                attribute::get_val(attribute, &val);
-                s_saturation_255 = matter_saturation_to_byte(val.val.u8);
-            }
-            fixture_set_hsi(s_hue_degrees, s_saturation_255);
-        } else if (color_mode == (uint8_t)ColorControl::ColorMode::kCurrentXAndCurrentY) {
-            attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentX::Id);
-            if (attribute) {
-                attribute::get_val(attribute, &val);
-                s_current_x = val.val.u16;
-            }
-            attribute = attribute::get(endpoint_id, ColorControl::Id, ColorControl::Attributes::CurrentY::Id);
-            if (attribute) {
-                attribute::get_val(attribute, &val);
-                s_current_y = val.val.u16;
-            }
-            apply_xy(s_current_x, s_current_y);
-        } else {
-            attribute = attribute::get(endpoint_id, ColorControl::Id,
-                                       ColorControl::Attributes::ColorTemperatureMireds::Id);
-            if (attribute) {
-                attribute::get_val(attribute, &val);
-                fixture_set_cct_kelvin(mireds_to_kelvin(val.val.u16));
-            }
-        }
+        apply_color_mode(endpoint_id, val.val.u8);
     }
 
     attribute = attribute::get(endpoint_id, LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id);
